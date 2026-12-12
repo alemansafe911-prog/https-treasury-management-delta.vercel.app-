@@ -1,3 +1,72 @@
+<!-- كود المزامنة الفورية مع سحابة Firebase -->
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-database-compat.js"></script>
+<script>
+  const firebaseConfig = {
+    apiKey: "AIzaSyBWvJioMu7B6pqB6UIoUClfamGIkn7scpk",
+    authDomain: "treasury-management-400cb.firebaseapp.com",
+    databaseURL: "https://treasury-management-400cb-default-rtdb.firebaseio.com",
+    projectId: "treasury-management-400cb",
+    storageBucket: "treasury-management-400cb.firebasestorage.app",
+    messagingSenderId: "606634764969",
+    appId: "1:606634764969:web:d30d75b6152162b03157b8"
+  };
+
+  firebase.initializeApp(firebaseConfig);
+  const dbRef = firebase.database().ref('treasury_cloud_sync');
+  let isSyncingFromCloud = false;
+
+  // مراقبة أي حفظ يحدث في المتصفح ورفعه للسحابة فوراً
+  const origSetItem = localStorage.setItem;
+  const origRemoveItem = localStorage.removeItem;
+  const origClear = localStorage.clear;
+
+  function pushAllToCloud() {
+    if (isSyncingFromCloud) return;
+    const allData = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && !k.startsWith('firebase')) {
+        allData[k] = localStorage.getItem(k);
+      }
+    }
+    dbRef.set(allData);
+  }
+
+  localStorage.setItem = function(k, v) {
+    origSetItem.apply(this, arguments);
+    pushAllToCloud();
+  };
+  localStorage.removeItem = function(k) {
+    origRemoveItem.apply(this, arguments);
+    pushAllToCloud();
+  };
+  localStorage.clear = function() {
+    origClear.apply(this, arguments);
+    pushAllToCloud();
+  };
+
+  // استقبال البيانات من السحابة وتحديث الصفحة تلقائياً
+  dbRef.on('value', (snapshot) => {
+    const cloudData = snapshot.val();
+    if (!cloudData) {
+      if (localStorage.length > 0) pushAllToCloud();
+      return;
+    }
+    let hasChanges = false;
+    isSyncingFromCloud = true;
+    for (const [k, v] of Object.entries(cloudData)) {
+      if (localStorage.getItem(k) !== v) {
+        origSetItem.call(localStorage, k, v);
+        hasChanges = true;
+      }
+    }
+    isSyncingFromCloud = false;
+    if (hasChanges) {
+      location.reload();
+    }
+  });
+</script>
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
