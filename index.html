@@ -1,4 +1,3 @@
-<!-- كود المزامنة الفورية المحسّن مع سحابة Firebase -->
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-database-compat.js"></script>
 <script>
@@ -13,61 +12,162 @@
   };
 
   firebase.initializeApp(firebaseConfig);
-  const dbRef = firebase.database().ref('treasury_backup_json');
-  let isSyncing = false;
+  const dbRef = firebase.database().ref('treasury_live_cloud_v2');
+  const CLIENT_NODE_ID = 'NODE_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now();
+  let isApplyingRemoteCloud = false;
+  let cloudPushDebounceTimer = null;
 
   const origSetItem = localStorage.setItem;
   const origRemoveItem = localStorage.removeItem;
   const origClear = localStorage.clear;
 
-  function pushAllToCloud() {
-    if (isSyncing) return;
-    const allData = {};
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && !k.startsWith('firebase') && !k.startsWith('tw-')) {
-        allData[k] = localStorage.getItem(k);
+  window.pushAllToCloud = function() {
+    if (isApplyingRemoteCloud) return;
+    if (typeof isReadOnlySession !== 'undefined' && isReadOnlySession) return;
+
+    clearTimeout(cloudPushDebounceTimer);
+    cloudPushDebounceTimer = setTimeout(async () => {
+      try {
+        const allLocalStorage = {};
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && !k.startsWith('firebase') && !k.startsWith('tw-') && !k.startsWith('sys_') && k !== 'treasury_active_sessions_v1') {
+            allLocalStorage[k] = localStorage.getItem(k);
+          }
+        }
+
+        const allIndexedDbRecords = {};
+        if (window.indexedDB) {
+          try {
+            const db = await new Promise((resolve, reject) => {
+              const req = indexedDB.open('TreasuryInfiniteDB_v1', 1);
+              req.onupgradeneeded = (e) => {
+                const d = e.target.result;
+                if (!d.objectStoreNames.contains('user_records')) {
+                  d.createObjectStore('user_records', { keyPath: 'prefix' });
+                }
+              };
+              req.onsuccess = (e) => resolve(e.target.result);
+              req.onerror = (e) => reject(e);
+            });
+
+            const rows = await new Promise((resolve) => {
+              const tx = db.transaction('user_records', 'readonly');
+              const store = tx.objectStore('user_records');
+              const getAllReq = store.getAll();
+              getAllReq.onsuccess = () => resolve(getAllReq.result || []);
+              getAllReq.onerror = () => resolve([]);
+            });
+
+            rows.forEach(item => {
+              if (item && item.prefix) {
+                allIndexedDbRecords[item.prefix] = item.records || [];
+              }
+            });
+          } catch (idbErr) {}
+        }
+
+        const payload = {
+          sender: CLIENT_NODE_ID,
+          updatedAt: Date.now(),
+          lsJson: JSON.stringify(allLocalStorage),
+          idbJson: JSON.stringify(allIndexedDbRecords)
+        };
+
+        await dbRef.set(payload);
+      } catch (err) {
+        console.error("Cloud Sync Push Error:", err);
       }
-    }
-    // حفظ كل البيانات كنص JSON واحد لتجنب رفض Firebase لأي رموز خاصة
-    dbRef.set(JSON.stringify(allData)).catch(err => console.error("Sync Error:", err));
-  }
+    }, 350);
+  };
 
   localStorage.setItem = function(k, v) {
     origSetItem.apply(this, arguments);
-    pushAllToCloud();
+    if (!isApplyingRemoteCloud && k && !k.startsWith('firebase') && !k.startsWith('sys_') && k !== 'treasury_active_sessions_v1') {
+      window.pushAllToCloud();
+    }
   };
   localStorage.removeItem = function(k) {
     origRemoveItem.apply(this, arguments);
-    pushAllToCloud();
+    if (!isApplyingRemoteCloud) window.pushAllToCloud();
   };
   localStorage.clear = function() {
     origClear.apply(this, arguments);
-    pushAllToCloud();
+    if (!isApplyingRemoteCloud) window.pushAllToCloud();
   };
 
-  dbRef.on('value', (snapshot) => {
-    const rawJson = snapshot.val();
-    if (!rawJson) {
-      pushAllToCloud();
+  dbRef.on('value', async (snapshot) => {
+    const packet = snapshot.val();
+    if (!packet || !packet.lsJson) {
+      window.pushAllToCloud();
       return;
     }
+    if (packet.sender === CLIENT_NODE_ID) return;
+
     try {
-      const cloudData = JSON.parse(rawJson);
-      let hasChanges = false;
-      isSyncing = true;
-      for (const [k, v] of Object.entries(cloudData)) {
+      isApplyingRemoteCloud = true;
+      const cloudLs = JSON.parse(packet.lsJson || '{}');
+      const cloudIdb = JSON.parse(packet.idbJson || '{}');
+      let hasAnyUpdate = false;
+
+      for (const [k, v] of Object.entries(cloudLs)) {
+        if (k === 'treasury_active_sessions_v1') continue;
         if (localStorage.getItem(k) !== v) {
           origSetItem.call(localStorage, k, v);
-          hasChanges = true;
+          hasAnyUpdate = true;
         }
       }
-      isSyncing = false;
-      if (hasChanges) {
-        location.reload();
+
+      if (window.indexedDB && Object.keys(cloudIdb).length > 0) {
+        try {
+          const db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open('TreasuryInfiniteDB_v1', 1);
+            req.onupgradeneeded = (e) => {
+              const d = e.target.result;
+              if (!d.objectStoreNames.contains('user_records')) {
+                d.createObjectStore('user_records', { keyPath: 'prefix' });
+              }
+            };
+            req.onsuccess = (e) => resolve(e.target.result);
+            req.onerror = (e) => reject(e);
+          });
+
+          await new Promise((resolve) => {
+            const tx = db.transaction('user_records', 'readwrite');
+            const store = tx.objectStore('user_records');
+            for (const [pref, recs] of Object.entries(cloudIdb)) {
+              store.put({ prefix: pref, records: recs, updatedAt: packet.updatedAt || Date.now() });
+            }
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          });
+          hasAnyUpdate = true;
+        } catch (e) {}
+      }
+
+      if (hasAnyUpdate && typeof userPrefix !== 'undefined' && userPrefix) {
+        if (cloudIdb[userPrefix] && Array.isArray(cloudIdb[userPrefix])) {
+          records = cloudIdb[userPrefix];
+        } else if (cloudLs[userPrefix + 'treasury_records']) {
+          try { records = JSON.parse(cloudLs[userPrefix + 'treasury_records']); } catch (e) {}
+        }
+
+        if (typeof renderRegistry === 'function') {
+          renderRegistry();
+        }
+
+        if (typeof restoreCurrentState === 'function') {
+          const activeEl = document.activeElement;
+          const isUserTypingNow = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA') && !(typeof isReadOnlySession !== 'undefined' && isReadOnlySession);
+          if (!isUserTypingNow) {
+            restoreCurrentState();
+          }
+        }
       }
     } catch (e) {
-      isSyncing = false;
+      console.error("Cloud Sync Receive Error:", e);
+    } finally {
+      isApplyingRemoteCloud = false;
     }
   });
 </script>
@@ -3241,7 +3341,7 @@
             return loaded;
         }
 
-        async function saveRecordsToStorage() {
+      async function saveRecordsToStorage() {
             if (!userPrefix || isReadOnlySession) return;
             try {
                 const db = await openInfiniteDB();
@@ -3260,6 +3360,10 @@
                 try {
                     localStorage.setItem(userPrefix + 'treasury_records', JSON.stringify(records.slice(0, 500)));
                 } catch (e2) {}
+            }
+
+            if (typeof window.pushAllToCloud === 'function') {
+                window.pushAllToCloud();
             }
         }
 
